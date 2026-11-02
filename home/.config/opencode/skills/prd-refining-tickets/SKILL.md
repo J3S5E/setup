@@ -51,10 +51,11 @@ Example is not to ask one agent to report back on files and functions, and anoth
 
 This is just information gathering step, you are not asking the agents what files/functionaloty should be created or updated, just what files/functionality is related to this ticket. This will help you later when you ask the agents to estimate the ticket and give you a better understanding of the scope of the ticket.
 
-### Step 3: Splitting the Ticket
+### Step 3: Splitting/Reviewing Subtasks
 
-Get latest ticket information using `prd-system_getTicket` to pass to the agents for this step.
+Get latest ticket information using `prd-system_getTicket` to pass to the agents for this step. Check `ticket.subtasks`.
 
+#### Branch A: No Existing Subtasks
 Ask `alignment` agents their opinion on whether this ticket should be split into sub-tickets or not.
 Sub-tickets are not for reviewing/testing the code, gathering information, and updating the description. They are more about breaking down the work into smaller pieces that can be worked on independently.
 Good candidates for sub-tickets are:
@@ -63,12 +64,34 @@ Good candidates for sub-tickets are:
 
 First ask the agents if they think the ticket should be split or not. If they say no then you can move on to the next step.
 
-#### Decided to split the ticket
-
 If they say yes then use `prd-system_getTicket` to get the latest ticket information and pass it to the new agents when you ask them how they will split this ticket.
 Then after you got a consensus you can ask `alignment` agents their opinion.
 Only split when you have a majority saying that it is worth splitting, we dont want to split willy-nilly.
 Once you know you are creating subtickets you can create the sub-tickets using the `prd-system_createSubtask` tool and link them to the original ticket.
+
+#### Branch B: Existing Subtasks Present
+For each existing subtask, dispatch `validation` agents (3) with full context:
+- Parent ticket: name, description, ACs, dependencies, estimation, techNotes
+- ALL subtasks: id, name, description, ACs, estimation, techNotes, dependencies
+
+Ask agents to vote **per subtask**: **KEEP / UPDATE name / UPDATE description / UPDATE fields / DELETE / SPLIT**
+
+Tally majority verdict per subtask (2/3 wins). For 3-way ties (1-1-1), dispatch a 4th agent as tiebreaker.
+
+| Verdict | Action |
+|---------|--------|
+| **KEEP** | No action - Step 4 refines with potentially updated ACs |
+| **UPDATE name** | `prd-system_updateName(id=subtaskId, gitRepo, name=newName)` |
+| **UPDATE description** | `prd-system_updateDescription(id=subtaskId, gitRepo, description=newDesc)` |
+| **UPDATE fields** (ACs/estimation/techNotes/deps) | Flag for Step 4 - let research agents provide new values |
+| **DELETE** | `prd-system_deleteSubtask(id=parentId, gitRepo, subtaskId=subtaskId)` |
+| **SPLIT** | `deleteSubtask` original → create new via `prd-system_createSubtask` |
+
+After processing all existing subtasks:
+- Ask `alignment` agents: "Are additional new subtasks needed for remaining uncovered parent scope?"
+- If yes → create new subtasks via `prd-system_createSubtask`
+
+Then proceed to Step 4.
 
 ### Step 4: Finalizing the Ticket (and sub-tickets if they exist)
 

@@ -1,32 +1,31 @@
-const fs = require("fs");
-const path = require("path");
-const { spawn } = require("child_process");
-const crypto = require("crypto");
+const { spawn } = require("child_process"); // keep this as CommonJS for compatibility
 
-const PRDS_DIR = path.join(__dirname, "prds");
-const VALIDATION_CONFIG_PATH = path.join(__dirname, "validation-commands.json");
+const PRD_SERVER_URL = process.env.PRD_SERVER_URL || "http://localhost:42069";
+const REPO_NAME = process.argv[2];
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+if (!REPO_NAME) {
+  console.error("Usage: node ralph.js <repo-name>");
+  process.exit(1);
+}
 
-const MAX_OUTPUT_SIZE = 10 * 1024 * 1024; // 10 MB
+const POLL_INTERVAL_MS = 5000;
+const HEARTBEAT_INTERVAL_MS = 15000;
+const COOLDOWN_BASE_MS = 1000;
+const MAX_COOLDOWN_MS = 60000;
+const LOCK_TTL_MS = 300000;
+const MAX_OUTPUT_SIZE = 10 * 1024 * 1024;
 
 let currentChild = null;
 let shuttingDown = false;
+let ralphInstance = null;
+let heartbeatInterval = null;
 
-/**
- * Returns a platform-appropriate environment variable reference.
- * On Windows (cmd.exe): %VARNAME%
- * On Unix (sh/bash/zsh): $VARNAME
- */
+const ticketCooldowns = new Map();
+
 function formatEnvVar(name) {
   return process.platform === "win32" ? `%${name}%` : `$${name}`;
 }
 
-/**
- * Kills a child process and its entire process tree.
- * On Windows: uses taskkill /T /F to force-kill the full tree.
- * On Unix: kills the process group by sending SIGTERM to -pid.
- */
 function killProcessTree(child) {
   const pid = child.pid;
   if (!pid) return;
@@ -34,11 +33,8 @@ function killProcessTree(child) {
     spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore" });
   } else {
     try {
-      // Negative PID kills the process group on Unix
       process.kill(-pid, "SIGTERM");
-    } catch (e) {
-      // Process may already be dead — ignore
-    }
+    } catch (e) {}
   }
 }
 
@@ -92,6 +88,303 @@ function runAndCapture(cmd, envVars = {}) {
   });
 }
 
+async function fetchWithRetry(url, options = {}, retries = 3, backoff = 1000) {
+  for (let i = 0; i < retries; i++) {
+    try {
+      const res = await fetch(url, options);
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`HTTP ${res.status}: ${text}`);
+      }
+      return res.json();
+    } catch (err) {
+      if (i === retries - 1) throw err;
+      await new Promise((r) => setTimeout(r, backoff * (i + 1)));
+    }
+  }
+}
+
+async function registerRalph() {
+  const res = await fetchWithRetry(`${PRD_SERVER_URL}/api/v1/ralph/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ repo: REPO_NAME }),
+  });
+  ralphInstance = res;
+  console.log(
+    `[${REPO_NAME}] Registered as ${ralphInstance.name} (${ralphInstance.id})`,
+  );
+  return ralphInstance;
+}
+
+async function sendHeartbeat() {
+  if (!ralphInstance) return;
+  try {
+    await fetchWithRetry(
+      `${PRD_SERVER_URL}/api/v1/ralph/heartbeat`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instanceId: ralphInstance.id }),
+      },
+      1,
+    );
+  } catch (err) {
+    console.error(`[${ralphInstance?.name}] Heartbeat failed:`, err.message);
+  }
+}
+
+async function acquireLock(ticketId, lockType) {
+  if (!ralphInstance) throw new Error("Not registered");
+  const res = await fetchWithRetry(
+    `${PRD_SERVER_URL}/api/v1/ralph/lock/acquire`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        instanceId: ralphInstance.id,
+        ticketId,
+        lockType,
+        ttlMs: LOCK_TTL_MS,
+      }),
+    },
+  );
+  return res.acquired;
+}
+
+async function releaseLock(ticketId) {
+  if (!ralphInstance) return;
+  try {
+    await fetchWithRetry(
+      `${PRD_SERVER_URL}/api/v1/ralph/lock/release`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          instanceId: ralphInstance.id,
+          ticketId,
+        }),
+      },
+      1,
+    );
+  } catch (err) {
+    console.error(
+      `[${ralphInstance.name}] Failed to release lock for ${ticketId}:`,
+      err.message,
+    );
+  }
+}
+
+async function findTicketsNeedingValidation() {
+  const url = `${PRD_SERVER_URL}/api/v1/tickets?repo=${encodeURIComponent(REPO_NAME)}&status=NEEDS_VALIDATION&parentOnly=true`;
+  return fetchWithRetry(url);
+}
+
+async function findSubtasksNeedingValidation(parentTicketId) {
+  const url = `${PRD_SERVER_URL}/api/v1/tickets?repo=${encodeURIComponent(REPO_NAME)}&status=NEEDS_VALIDATION&parentId=${parentTicketId}`;
+  return fetchWithRetry(url);
+}
+
+async function findTicketsNeedingProcessing() {
+  const statuses = [
+    "NEEDS_REFINEMENT",
+    "NEEDS_PLAN",
+    "READY_PLAN_REVIEW",
+    "NEEDS_PLAN_UPDATING",
+    "NEEDS_IMPLEMENTING",
+    "NEEDS_SUBTICKETS_PROCESSED",
+    "NEEDS_IMPLEMENTATION_UPDATE",
+    "NEEDS_REVIEW",
+    "NEEDS_SECURITY_REVIEW",
+    "NEEDS_QA",
+    "NEEDS_PR",
+    "NEEDS_GIT_MERGE",
+    "NEEDS_PR_MAINTENANCE",
+    "NEEDS_FINALIZING",
+    "NEEDS_CLEANUP",
+  ].join(",");
+  const url = `${PRD_SERVER_URL}/api/v1/tickets?repo=${encodeURIComponent(REPO_NAME)}&status=${statuses}&parentOnly=true`;
+  return fetchWithRetry(url);
+}
+
+async function getValidationConfig(ticket) {
+  const url = `${PRD_SERVER_URL}/api/v1/repos/${encodeURIComponent(REPO_NAME)}/validate`;
+  return fetchWithRetry(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ticketId: ticket.id }),
+  });
+}
+
+async function uploadEvidence(ticketId, evidence) {
+  const url = `${PRD_SERVER_URL}/api/v1/tickets/${ticketId}/evidence`;
+  return fetchWithRetry(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(evidence),
+  });
+}
+
+async function submitValidationResults(ticketId, runId, results) {
+  const url = `${PRD_SERVER_URL}/api/v1/tickets/${ticketId}/validation-results`;
+  return fetchWithRetry(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ runId, results }),
+  });
+}
+
+async function runValidationLocally(ticket, config) {
+  const results = [];
+
+  for (const check of config.checks) {
+    const startTime = Date.now();
+    const cmd = check.cmd.replace("{worktree}", ticket.worktreeDir);
+
+    try {
+      const { stdout, stderr, exitCode } = await runAndCapture(cmd, {
+        WORKTREE_DIR: ticket.worktreeDir,
+        ...check.env,
+      });
+
+      const evidence = await uploadEvidence(ticket.id, {
+        contentType: "text/plain",
+        source: "validation",
+        type: "build_output",
+        content: stdout + stderr,
+        passed: exitCode === 0,
+      });
+
+      results.push({
+        checkName: check.name,
+        passed: exitCode === 0,
+        evidenceId: evidence.id,
+        stdout,
+        stderr,
+        exitCode,
+        durationMs: Date.now() - startTime,
+      });
+    } catch (err) {
+      const evidence = await uploadEvidence(ticket.id, {
+        contentType: "text/plain",
+        source: "validation",
+        type: "build_output",
+        content: `Error: ${err.message}`,
+        passed: false,
+      });
+
+      results.push({
+        checkName: check.name,
+        passed: false,
+        evidenceId: evidence.id,
+        stdout: "",
+        stderr: err.message,
+        exitCode: -1,
+        durationMs: Date.now() - startTime,
+      });
+    }
+  }
+
+  return results;
+}
+
+function getCooldown(ticketId) {
+  return ticketCooldowns.get(ticketId) || 0;
+}
+
+function setCooldown(ticketId, ms) {
+  ticketCooldowns.set(ticketId, Date.now() + ms);
+}
+
+function shouldProcess(ticketId) {
+  return Date.now() >= getCooldown(ticketId);
+}
+
+async function processTicket(ticket) {
+  if (!shouldProcess(ticket.id)) return false;
+
+  console.log(
+    `[${ralphInstance.name}] Validating ticket ${ticket.id} (${ticket.name})`,
+  );
+
+  const acquired = await acquireLock(ticket.id, "validation");
+  if (!acquired) {
+    console.log(
+      `[${ralphInstance.name}] Could not acquire validation lock for ${ticket.id}`,
+    );
+    return false;
+  }
+
+  try {
+    const { runId, config } = await getValidationConfig(ticket);
+    const results = await runValidationLocally(ticket, config);
+    await submitValidationResults(ticket.id, runId, results);
+
+    console.log(
+      `[${ralphInstance.name}] Validation submitted for ${ticket.id}`,
+    );
+    setCooldown(ticket.id, COOLDOWN_BASE_MS);
+    return true;
+  } catch (err) {
+    console.error(
+      `[${ralphInstance.name}] Validation failed for ${ticket.id}:`,
+      err.message,
+    );
+    const current = getCooldown(ticket.id) - Date.now();
+    setCooldown(
+      ticket.id,
+      Math.min(current * 2 || COOLDOWN_BASE_MS, MAX_COOLDOWN_MS),
+    );
+    return false;
+  } finally {
+    await releaseLock(ticket.id);
+  }
+}
+
+async function processTicketWithAgent(ticket) {
+  if (!shouldProcess(ticket.id)) return false;
+
+  const acquired = await acquireLock(ticket.id, "processing");
+  if (!acquired) {
+    console.log(
+      `[${ralphInstance.name}] Could not acquire processing lock for ${ticket.id}`,
+    );
+    return false;
+  }
+
+  try {
+    const prdIdRef = formatEnvVar("RALPH_PRD_ID");
+    const repoNameRef = formatEnvVar("RALPH_REPO_NAME");
+    const cmd = `opencode --agent "Scrum Master" run "process ticket -- id - ${prdIdRef} repo - ${repoNameRef}" --pure true`;
+    const startTime = Date.now();
+    console.log(
+      `\n--- Processing: ${ticket.id} - ${ticket.name} (${ticket.status}) ---`,
+    );
+    console.log(`Running: ${cmd}\n`);
+
+    await runAsync(cmd, {
+      RALPH_PRD_ID: ticket.id,
+      RALPH_REPO_NAME: REPO_NAME,
+    });
+
+    console.log(
+      `[ralph] Processed ${ticket.id} in ${((Date.now() - startTime) / 1000).toFixed(1)}s (${ticket.status})`,
+    );
+    setCooldown(ticket.id, COOLDOWN_BASE_MS);
+    return true;
+  } catch (err) {
+    console.error(`Command failed for ${ticket.id}: ${err.message}`);
+    const current = getCooldown(ticket.id) - Date.now();
+    setCooldown(
+      ticket.id,
+      Math.min(current * 2 || COOLDOWN_BASE_MS, MAX_COOLDOWN_MS),
+    );
+    return false;
+  } finally {
+    await releaseLock(ticket.id);
+  }
+}
+
 function runAsync(cmd, envVars = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, [], {
@@ -120,350 +413,25 @@ function runAsync(cmd, envVars = {}) {
   });
 }
 
-const ticketStatusTracker = new Map();
-
-function loadValidationConfig() {
-  try {
-    const data = fs.readFileSync(VALIDATION_CONFIG_PATH, "utf-8");
-    return JSON.parse(data);
-  } catch {
-    return {};
-  }
-}
-
-function loadTicket(id, gitRepo) {
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(`Invalid ticket id: "${id}"`);
-  if (!/^[a-zA-Z0-9_-]+$/.test(gitRepo)) throw new Error(`Invalid git repo: "${gitRepo}". Must contain only alphanumeric characters, hyphens, and underscores.`);
-  const prdPath = path.join(PRDS_DIR, `${gitRepo}__${id}.json`);
-  if (!fs.existsSync(prdPath)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(prdPath, "utf-8"));
-  } catch (err) {
-    throw new Error(
-      `Failed to parse ticket "${gitRepo}__${id}.json": ${err.message}`,
-    );
-  }
-}
-
-function saveTicket(ticket, gitRepo) {
-  if (!/^[a-zA-Z0-9_-]+$/.test(ticket.id)) throw new Error(`Invalid ticket id: "${ticket.id}"`);
-  if (!/^[a-zA-Z0-9_-]+$/.test(gitRepo)) throw new Error(`Invalid git repo: "${gitRepo}". Must contain only alphanumeric characters, hyphens, and underscores.`);
-  const prdPath = path.join(PRDS_DIR, `${gitRepo}__${ticket.id}.json`);
-  fs.writeFileSync(prdPath, JSON.stringify(ticket, null, 2), "utf-8");
-}
-
-/**
- * Verifies that a resolved path is within the PRDS_DIR/evidence/ directory.
- * Throws on path traversal attempts.
- */
-function assertPathWithinEvidence(resolved) {
-  const evidenceRoot = path.resolve(path.join(PRDS_DIR, "evidence"));
-  const target = path.resolve(resolved);
-  if (!target.startsWith(evidenceRoot + path.sep) && target !== evidenceRoot) {
-    throw new Error(
-      `Path traversal denied: ${target} is outside ${evidenceRoot}`,
-    );
-  }
-}
-
-async function validateTicket(ticket, parentTicket) {
-  const _vtStart = Date.now();
-  const config = loadValidationConfig();
-  const gitRepo = ticket.gitRepo;
-  const repoConfig = config[gitRepo];
-
-  if (!repoConfig || !repoConfig.checks || repoConfig.checks.length === 0) {
-    console.log(
-      `[ralph] No validation checks for "${gitRepo}" — adding suggestion and advancing`,
-    );
-    if (!ticket.suggestions) ticket.suggestions = [];
-    ticket.suggestions.push({
-      suggestionId: crypto.randomUUID(),
-      message: `No validation commands configured for repo "${gitRepo}". Mechanical checks (lint, type-check, tests) were not run before review.`,
-      source: "implementation",
-      createdAt: new Date().toISOString(),
-    });
-    ticket.status = "Needs Review";
-    if (!parentTicket) saveTicket(ticket, gitRepo);
-    return;
-  }
-
-  const worktreeBase = repoConfig.worktreeBase || process.cwd();
-  const worktreeAbs = path.resolve(worktreeBase, ticket.worktreeDir || ".");
-  console.log(
-    `[ralph] Validating ${ticket.id} — ${repoConfig.checks.length} check(s) in ${worktreeAbs}`,
-  );
-
-  const results = [];
-  for (const check of repoConfig.checks) {
-    // Pass worktree path as environment variable instead of shell escaping
-    const cmd = check.cmd.replace(/\{worktree\}/g, formatEnvVar("WORKTREE_DIR"));
-    console.log(`[ralph]   ${check.name}: ${cmd}`);
-    const { code, output } = await runAndCapture(cmd, {
-      WORKTREE_DIR: worktreeAbs,
-    });
-    results.push({ ...check, code, output, passed: code === 0 });
-  }
-
-  if (!ticket.evidence) ticket.evidence = [];
-  const evDir = path.join(PRDS_DIR, "evidence", `${gitRepo}__${ticket.id}`);
-
-  // Path containment check for evidence directory
-  try {
-    assertPathWithinEvidence(evDir);
-  } catch (err) {
-    console.error(
-      `[ralph] ${err.message} — skipping evidence write for ${ticket.id}`,
-    );
-    ticket.status = "Needs Human Intervention";
-    if (!parentTicket) saveTicket(ticket, gitRepo);
-    return;
-  }
-
-  if (!fs.existsSync(evDir)) fs.mkdirSync(evDir, { recursive: true });
-
-  const allPassed = results.every((r) => r.passed);
-
-  for (const result of results) {
-    const evidenceId = crypto.randomUUID();
-    const slug =
-      result.name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-|-$/g, "")
-        .slice(0, 60) || "validation";
-    const destFile = `${slug}__${evidenceId}.txt`;
-    const destPath = path.join(evDir, destFile);
-    const header = `Command: ${result.cmd}\nExit Code: ${result.code}\n\n`;
-    fs.writeFileSync(destPath, header + result.output, "utf-8");
-
-    const evidenceType = result.name.toLowerCase().includes("test")
-      ? "test_output"
-      : "build_output";
-    ticket.evidence.push({
-      evidenceId,
-      description: `${result.name}: exit code ${result.code}`,
-      type: evidenceType,
-      source: "implementation",
-      filePath: path.join("evidence", `${gitRepo}__${ticket.id}`, destFile),
-      contentType: "text/plain",
-      createdAt: new Date().toISOString(),
-    });
-  }
-
-  if (allPassed) {
-    ticket.status = "Needs Review";
-    // Reset validation attempts counter on success
-    ticket.validationAttempts = 0;
-    console.log(
-      `[ralph] All ${results.length} check(s) passed — set to Needs Review`,
-    );
-  } else {
-    // Circuit breaker — escalate after 3 consecutive validation failures
-    ticket.validationAttempts = (ticket.validationAttempts || 0) + 1;
-    if (ticket.validationAttempts >= 3) {
-      ticket.status = "Needs Human Intervention";
-      delete ticket.validationAttempts;
-      if (!ticket.suggestions) ticket.suggestions = [];
-      ticket.suggestions.push({
-        suggestionId: crypto.randomUUID(),
-        message: `Validation failed 3 consecutive times — automated checks keep failing. Manual review required.`,
-        source: "implementation",
-        createdAt: new Date().toISOString(),
-      });
-      console.log(
-        `[ralph] Validation failed 3 consecutive times — escalating to human`,
-      );
-    } else {
-      const failed = results.filter((r) => !r.passed);
-      ticket.reviewComments = failed.map(
-        (r) =>
-          `[Validation] ${r.name} failed (exit code ${r.code}). See evidence for details.`,
-      );
-      ticket.status = "Needs Implementation Update";
-      console.log(
-        `[ralph] ${failed.length}/${results.length} failed — set to Needs Implementation Update with review comments`,
-      );
-    }
-  }
-
-  if (!parentTicket) saveTicket(ticket, gitRepo);
-  console.log(`[ralph] Validated ${ticket.id} in ${((Date.now() - _vtStart) / 1000).toFixed(1)}s`);
-}
-
-async function validateSubtask(parentTicket, subtask) {
-  const subtaskTicket = {
-    ...subtask,
-    gitRepo: parentTicket.gitRepo,
-  };
-
-  await validateTicket(subtaskTicket, parentTicket);
-
-  const parent = loadTicket(parentTicket.id, parentTicket.gitRepo);
-  const idx = parent.subtasks.findIndex((s) => s.id === subtask.id);
-  if (idx === -1) {
-    console.error(
-      `[ralph] Subtask ${subtask.id} not found in parent ${parentTicket.id} — skipping`,
-    );
-    return;
-  }
-
-  parent.subtasks[idx].status = subtaskTicket.status;
-  parent.subtasks[idx].reviewComments = subtaskTicket.reviewComments;
-  parent.subtasks[idx].evidence = subtaskTicket.evidence;
-  if (subtaskTicket.suggestions) {
-    parent.subtasks[idx].suggestions = subtaskTicket.suggestions;
-  }
-  saveTicket(parent, parentTicket.gitRepo);
-
-  if (subtaskTicket.status === "Needs Human Intervention") {
-    console.error(`[ralph] ⚠️ Subtask ${subtask.id} (${subtask.name}) requires human intervention — parent ticket ${parentTicket.id} will be blocked until resolved.`);
-  }
-}
-
-async function findAndProcess(repoName) {
-  let files;
-  try {
-    files = fs.readdirSync(PRDS_DIR).filter((f) => f.endsWith(".json"));
-  } catch {
-    console.error(`Cannot read PRDs directory: ${PRDS_DIR}`);
-    process.exit(1);
-  }
-
-  const candidates = [];
-  for (const file of files) {
-    // Try-catch around JSON.parse to handle corrupt files
+async function cleanup() {
+  if (heartbeatInterval) clearInterval(heartbeatInterval);
+  if (currentChild) killProcessTree(currentChild);
+  if (ralphInstance) {
     try {
-      const content = JSON.parse(
-        fs.readFileSync(path.join(PRDS_DIR, file), "utf-8"),
+      await fetch(
+        `${PRD_SERVER_URL}/api/v1/ralph/instances/${ralphInstance.id}`,
+        { method: "DELETE" },
       );
-      if (content.gitRepo === repoName) {
-        candidates.push(content);
-      }
-    } catch (err) {
-      console.error(
-        `[ralph] Skipping corrupt ticket file: ${file} — ${err.message}`,
-      );
-      continue;
-    }
-  }
-
-  if (candidates.length === 0) {
-    return null;
-  }
-
-  const prds = candidates.filter(
-    (prd) => !prd.status.toLowerCase().includes("human"),
-  );
-
-  if (prds.length === 0) {
-    return null;
-  }
-
-  for (let i = prds.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [prds[i], prds[j]] = [prds[j], prds[i]];
-  }
-
-  for (const prd of prds) {
-    const lastStatus = ticketStatusTracker.get(prd.id)?.status;
-    if (lastStatus !== prd.status) {
-      ticketStatusTracker.set(prd.id, {
-        status: prd.status,
-        retryCount: 0,
-      });
-      return prd;
-    }
-  }
-
-  const weights = prds.map((prd) => {
-    const tracker = ticketStatusTracker.get(prd.id);
-    const weight = 1 / ((tracker?.retryCount ?? 0) + 1);
-    return { prd, weight, tracker };
-  });
-  const totalWeight = weights.reduce((sum, w) => sum + w.weight, 0);
-  let r = Math.random() * totalWeight;
-  for (const { prd, weight, tracker } of weights) {
-    r -= weight;
-    if (r > 0) continue;
-
-    if (!tracker) {
-      ticketStatusTracker.set(prd.id, { status: prd.status, retryCount: 0 });
-      return prd;
-    }
-
-    const seconds = Math.min(Math.pow(4, tracker.retryCount), 600);
-    console.log(
-      `[ralph] ${prd.id} cooling down — skipping for ${seconds}s (retry #${tracker.retryCount})`,
-    );
-    await sleep(seconds * 1000);
-    tracker.retryCount += 1;
-    ticketStatusTracker.set(prd.id, tracker);
-    return prd;
-  }
-
-  return null;
-}
-
-// PID lock file management
-
-function checkLockFile() {
-  const lockPath = path.join(__dirname, "ralph.lock");
-  try {
-    // Check for stale lock file
-    try {
-      const existing = fs.readFileSync(lockPath, "utf-8").trim();
-      const pid = parseInt(existing, 10);
-      if (!isNaN(pid)) {
-        try {
-          process.kill(pid, 0);
-          console.error(`[ralph] Another instance is running (PID ${pid}). Exiting.`);
-          process.exit(1);
-        } catch {
-          console.log(`[ralph] Removing stale lock file (PID ${pid} not running).`);
-        }
-      }
-    } catch {
-      // File doesn't exist or can't be read — that's fine
-    }
-    
-    // Atomic acquire
-    const fd = fs.openSync(lockPath, "wx");
-    fs.writeSync(fd, String(process.pid));
-    fs.closeSync(fd);
-  } catch (err) {
-    if (err.code === "EEXIST") {
-      console.error("[ralph] Lock file already exists. Another instance may be running. Exiting.");
-      process.exit(1);
-    }
-    console.error(`[ralph] Failed to acquire lock: ${err.message}`);
-    process.exit(1);
+    } catch (e) {}
   }
 }
-
-function removeLockFile() {
-  const lockPath = path.join(__dirname, "ralph.lock");
-  try {
-    if (fs.existsSync(lockPath)) {
-      fs.unlinkSync(lockPath);
-    }
-  } catch (err) {
-    // Best-effort cleanup
-  }
-}
-
-// Graceful shutdown handlers
 
 function setupShutdownHandlers() {
   const shutdown = (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[ralph] Received ${signal} — shutting down gracefully...`);
-    if (currentChild) {
-      killProcessTree(currentChild);
-    }
-    removeLockFile();
-    process.exit(process.exitCode || 0);
+    cleanup().then(() => process.exit(process.exitCode || 0));
   };
 
   process.on("SIGTERM", () => shutdown("SIGTERM"));
@@ -475,95 +443,58 @@ function setupShutdownHandlers() {
   });
 }
 
-async function main() {
-  // Check PID lock file before starting
-  checkLockFile();
+async function mainLoop() {
+  await registerRalph();
 
-  // Register graceful shutdown handlers
-  setupShutdownHandlers();
+  heartbeatInterval = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
 
-  const sessionId = crypto.randomUUID().slice(0, 8);
-  const repoName = process.argv[2];
-  if (!repoName) {
-    console.error("Usage: node ralph.js <repo-name>");
-    removeLockFile();
-    process.exit(1);
-  }
+  console.log(
+    `[${ralphInstance.name}] Ralph daemon started, polling ${PRD_SERVER_URL}`,
+  );
 
-  let heartbeatCount = 0;
-  while (true) {
-    if (shuttingDown) {
-      console.log("[ralph] Shutdown requested — exiting loop.");
-      break;
-    }
-
-    const prd = await findAndProcess(repoName);
-
-    if (!prd) {
-      const seconds = 5;
-      heartbeatCount++;
-      if (heartbeatCount % 6 === 0) {
-        console.log(`[ralph] Alive — waiting for tickets...`);
-      }
-      await sleep(seconds * 1000);
-      continue;
-    }
-
-    const pendingSubtask = prd.subtasks?.find(
-      (s) => s.status === "Needs Validation",
-    );
-    if (pendingSubtask) {
-      try {
-        await validateSubtask(prd, pendingSubtask);
-      } catch (err) {
-        console.log(
-          `[ralph] Validation failed for ${prd.id}: ${err.message}`,
-        );
-        pendingSubtask.reviewComments = [
-          `Error during validation: ${err.message}`,
-        ];
-        pendingSubtask.status = "Needs Implementation Update";
-        saveTicket(prd, repoName);
-      }
-      continue;
-    }
-
-    if (prd.status === "Needs Validation") {
-      try {
-        await validateTicket(prd);
-      } catch (err) {
-        console.log(
-          `[ralph] Validation failed for ${prd.id}: ${err.message}`,
-        );
-        prd.reviewComments = [`Error during validation: ${err.message}`];
-        prd.status = "Needs Implementation Update";
-        saveTicket(prd, repoName);
-      }
-      continue;
-    }
-
-    // Pass prd.id and repoName as environment variables to avoid shell injection
-    const prdIdRef = formatEnvVar("RALPH_PRD_ID");
-    const repoNameRef = formatEnvVar("RALPH_REPO_NAME");
-    const cmd = `opencode --agent "Scrum Master" run "process ticket -- id - ${prdIdRef} repo - ${repoNameRef}" --pure true`;
-    const startTime = Date.now();
-    console.log(
-      `\n--- Processing: ${prd.id} - ${prd.name} (${prd.status}) ---`,
-    );
-    console.log(`Running: ${cmd}\n`);
-
+  while (!shuttingDown) {
     try {
-      await runAsync(cmd, {
-        RALPH_PRD_ID: prd.id,
-        RALPH_REPO_NAME: repoName,
-      });
+      // First: handle validation for tickets/subtasks in NEEDS_VALIDATION
+      const parents = await findTicketsNeedingValidation();
+      for (const parent of parents) {
+        if (parent.subtasks && parent.subtasks.length > 0) {
+          const subtasks = await findSubtasksNeedingValidation(parent.id);
+          for (const subtask of subtasks) {
+            if (await processTicket(subtask)) break;
+          }
+        } else {
+          await processTicket(parent);
+        }
+      }
+
+      // Second: process tickets through their lifecycle via opencode agent
+      const processingTickets = await findTicketsNeedingProcessing();
+      processingTickets.sort(() => Math.random() - 0.5);
+      for (const ticket of processingTickets) {
+        // Skip if ticket has subtasks that aren't done yet
+        if (
+          ticket.subtasks &&
+          ticket.subtasks.some((s) => s.status !== "DONE")
+        ) {
+          continue;
+        }
+        if (await processTicketWithAgent(ticket)) break; // One at a time
+      }
     } catch (err) {
-      console.error(`Command failed for ${prd.id}: ${err.message}`);
+      console.error(`[${ralphInstance?.name}] Poll error:`, err.message);
+    } finally {
+      console.log(`[${ralphInstance?.name}] Poll cycle complete.`);
     }
-    console.log(`[ralph] Processed ${prd.id} in ${((Date.now() - startTime) / 1000).toFixed(1)}s (${prd.status})`);
+
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
 
-  removeLockFile();
+  console.log(`[${ralphInstance?.name}] Shutting down...`);
+  await cleanup();
 }
 
-main();
+setupShutdownHandlers();
+mainLoop().catch((err) => {
+  console.error("Fatal error:", err);
+  process.exit(1);
+});
