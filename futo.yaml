@@ -1,37 +1,47 @@
-name: QWERKY
+name: Custom QWERKY
 attributes:
   moreKeyMode: OnlyExplicit
 rows:
   - letters:
       - type: case
-        normal: [q, "1", "%"]
-        shifted: [Q, "!", "%"]
+        normal: [q, "1", "%|%"]
+        shifted: [Q, "1", "%|%"]
+        shiftedManually: [Q, "!", "%|%"]
       - type: case
-        normal: [w, "2", "@"]
-        shifted: [W, "@", "#"]
+        normal: [w, "2", "\\"]
+        shifted: [W, "2", "\\"]
+        shiftedManually: [W, "@", "\\"]
       - type: case
-        normal: [e, "3", "#"]
-        shifted: [E, "#", "$"]
+        normal: [e, "3", "|", "é", "è", "ê", "ë", "ē"]
+        shifted: [E, "3", "|", "É", "È", "Ê", "Ë", "Ē"]
+        shiftedManually: [E, "#", "|", "É", "È", "Ê", "Ë", "Ē"]
       - type: case
-        normal: [r, "4", "$"]
-        shifted: [R, "$", "%"]
+        normal: [r, "4", "="]
+        shifted: [R, "4", "="]
+        shiftedManually: [R, "$", "="]
       - type: case
-        normal: [t, "5", "%"]
-        shifted: [T, "%", "^"]
+        normal: [t, "5", "["]
+        shifted: [T, "5", "["]
+        shiftedManually: [T, "%|%", "["]
       - type: case
-        normal: [y, "6", "^"]
-        shifted: [Y, "^", "&"]
+        normal: [y, "6", "]"]
+        shifted: [Y, "6", "]"]
+        shiftedManually: [Y, "^", "]"]
       - type: case
-        normal: [u, "7", "&"]
-        shifted: [U, "&", "*"]
+        normal: [u, "7", "<", "ú", "ù", "û", "ü", "ū"]
+        shifted: [U, "7", "<", "Ú", "Ù", "Û", "Ü", "Ū"]
+        shiftedManually: [U, "&", "<", "Ú", "Ù", "Û", "Ü", "Ū"]
       - type: case
-        normal: [i, "8", "*"]
-        shifted: [I, "*", "("]
+        normal: [i, "8", ">", "í", "ì", "î", "ï", "ī"]
+        shifted: [I, "8", ">", "Í", "Ì", "Î", "Ï", "Ī"]
+        shiftedManually: [I, "*", ">", "Í", "Ì", "Î", "Ï", "Ī"]
       - type: case
-        normal: [o, "9", "("]
-        shifted: [O, "(", ")"]
+        normal: [o, "9", "{", "ó", "ò", "ô", "ö", "ō", "õ", "ø", "œ"]
+        shifted: [O, "9", "{", "Ó", "Ò", "Ô", "Ö", "Ō", "Õ", "Ø", "Œ"]
+        shiftedManually: [O, "(", "{", "Ó", "Ò", "Ô", "Ö", "Ō", "Õ", "Ø", "Œ"]
       - type: case
-        normal: [p, "0", ")"]
-        shifted: [P, ")", "_"]
+        normal: [p, "0", "}"]
+        shifted: [P, "0", "}"]
+        shiftedManually: [P, ")", "}"]
   - letters: a s d f g h j k l
   - letters: z x c v b n m
