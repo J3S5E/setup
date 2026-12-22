@@ -43,5 +43,53 @@ rows:
         normal: [p, "0", "}"]
         shifted: [P, "0", "}"]
         shiftedManually: [P, ")", "}"]
-  - letters: a s d f g h j k l
-  - letters: z x c v b n m
+  - letters:
+    - type: case
+      normal: [a, "@", "á", "à", "â", "ä", "ā", "æ", "ã", "å"]
+      shifted: [A, "@", "Á", "À", "Â", "Ä", "Ā", "Æ", "Ã", "Å"]
+    - type: case
+      normal: [s, "#", "ß"]
+      shifted: [S, "#", "ß"]
+    - type: case
+      normal: [d, "$"]
+      shifted: [D, "$"]
+    - type: case
+      normal: [f, "_"]
+      shifted: [F, "_"]
+    - type: case
+      normal: [g, "&"]
+      shifted: [G, "&"]
+    - type: case
+      normal: [h, "-"]
+      shifted: [H, "-"]
+    - type: case
+      normal: [j, "+"]
+      shifted: [J, "+"]
+    - type: case
+      normal: [k, "("]
+      shifted: [K, "("]
+    - type: case
+      normal: [l, ")"]
+      shifted: [L, ")"]
+  - letters:
+    - type: case
+      normal: [z, "*"]
+      shifted: [Z, "*"]
+    - type: case
+      normal: [x, "\""]
+      shifted: [X, "\""]
+    - type: case
+      normal: [c, "'", "ç"]
+      shifted: [C, "'", "Ç"]
+    - type: case
+      normal: [v, ":"]
+      shifted: [V, ":"]
+    - type: case
+      normal: [b, ";"]
+      shifted: [B, ";"]
+    - type: case
+      normal: [n, "!", "ñ"]
+      shifted: [N, "!", "Ñ"]
+    - type: case
+      normal: [m, "?"]
+      shifted: [M, "?"]
