@@ -1,0 +1,37 @@
+name: QWERKY
+attributes:
+  moreKeyMode: OnlyExplicit
+rows:
+  - letters:
+      - type: case
+        normal: [q, "1", "%"]
+        shifted: [Q, "!", "%"]
+      - type: case
+        normal: [w, "2", "@"]
+        shifted: [W, "@", "#"]
+      - type: case
+        normal: [e, "3", "#"]
+        shifted: [E, "#", "$"]
+      - type: case
+        normal: [r, "4", "$"]
+        shifted: [R, "$", "%"]
+      - type: case
+        normal: [t, "5", "%"]
+        shifted: [T, "%", "^"]
+      - type: case
+        normal: [y, "6", "^"]
+        shifted: [Y, "^", "&"]
+      - type: case
+        normal: [u, "7", "&"]
+        shifted: [U, "&", "*"]
+      - type: case
+        normal: [i, "8", "*"]
+        shifted: [I, "*", "("]
+      - type: case
+        normal: [o, "9", "("]
+        shifted: [O, "(", ")"]
+      - type: case
+        normal: [p, "0", ")"]
+        shifted: [P, ")", "_"]
+  - letters: a s d f g h j k l
+  - letters: z x c v b n m
